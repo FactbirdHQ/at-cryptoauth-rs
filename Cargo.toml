@@ -46,3 +46,7 @@ default = ["embedded-tls", "pem"]
 embedded-tls = ["dep:embedded-tls", "dep:sha2"]
 
 pem = ["dep:pem-rfc7468"]
+
+[dev-dependencies]
+# Software ECDSA verification stands in for the ATECC608 in the TLS verifier tests.
+p256 = { version = "0.13.2", default-features = false, features = ["ecdsa"] }
