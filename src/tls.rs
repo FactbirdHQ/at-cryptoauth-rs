@@ -2,22 +2,31 @@
 //!
 //! Provides [`AteccProvider`] implementing [`embedded_tls::CryptoProvider`] with
 //! hardware-backed ECDSA verification and signing through the ATECC608 secure element.
+//!
+//! Server chain validation: every signature is ECDSA P-256 with SHA-256 and is
+//! verified in the ATECC608, up to one of the configured trust anchors. Issuers
+//! must be CA certificates (basicConstraints, pathLenConstraint, keyUsage), the
+//! leaf must not be one, and the hostname is matched against the leaf's DNS
+//! SANs (CN only when it has none). Certificate validity periods are NOT
+//! checked: this driver has no trusted clock.
 
 use crate::AtCaClient;
 use crate::cert::compressed::CertificateDefinition;
-use crate::command::PublicKey;
+use crate::command::{Digest, PublicKey};
 use crate::memory::Slot;
 
 use der::asn1::{
-    AnyRef, BitStringRef, GeneralizedTime, IntRef, ObjectIdentifier, SequenceOf, SetOf, UtcTime,
+    AnyRef, BitStringRef, GeneralizedTime, IntRef, ObjectIdentifier, OctetStringRef, SequenceOf,
+    SetOf, UtcTime,
 };
-use der::{Choice, Decode, Enumerated, Reader, Sequence, SliceReader, ValueOrd};
+use der::{Choice, Decode, Enumerated, Header, Reader, Sequence, SliceReader, ValueOrd};
 use embassy_sync::blocking_mutex::raw::RawMutex;
 use embedded_tls::{
     Aes128GcmSha256, Certificate, CertificateEntryRef, CertificateRef, CertificateVerifyRef,
     NoVerify, SignatureScheme, TlsError, TlsVerifier,
 };
 use heapless::Vec;
+use p256::ecdsa::Signature;
 use sha2::Digest as _;
 
 use core::cmp::Ordering;
@@ -27,8 +36,17 @@ use core::cmp::Ordering;
 // ---------------------------------------------------------------------------
 
 const COMMON_NAME_OID: ObjectIdentifier = ObjectIdentifier::new_unwrap("2.5.4.3");
+const KEY_USAGE_OID: ObjectIdentifier = ObjectIdentifier::new_unwrap("2.5.29.15");
+const SUBJECT_ALT_NAME_OID: ObjectIdentifier = ObjectIdentifier::new_unwrap("2.5.29.17");
+const BASIC_CONSTRAINTS_OID: ObjectIdentifier = ObjectIdentifier::new_unwrap("2.5.29.19");
 
 const ECDSA_SHA256_OID: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.10045.4.3.2");
+
+/// keyCertSign is bit 5 of the KeyUsage BIT STRING (RFC 5280 4.2.1.3), counted from the MSB.
+const KEY_CERT_SIGN_MASK: u8 = 0x80 >> 5;
+
+/// dNSName GeneralName: context-specific, primitive, tag number 2.
+const DNS_NAME_TAG: u8 = 0x82;
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq, PartialOrd, Ord, Sequence, ValueOrd)]
 struct AlgorithmIdentifier<'a> {
@@ -97,6 +115,8 @@ struct TbsCertificate<'a> {
     #[asn1(context_specific = "2", tag_mode = "IMPLICIT", optional = "true")]
     subject_unique_id: Option<BitStringRef<'a>>,
 
+    /// The `SEQUENCE OF Extension`, walked lazily by [`find_extension`] so the
+    /// number of extensions is not capped by a fixed-size container.
     #[asn1(context_specific = "3", tag_mode = "EXPLICIT", optional = "true")]
     extensions: Option<AnyRef<'a>>,
 }
@@ -106,6 +126,22 @@ struct DecodedCertificate<'a> {
     tbs_certificate: TbsCertificate<'a>,
     signature_algorithm: AlgorithmIdentifier<'a>,
     signature: BitStringRef<'a>,
+}
+
+#[derive(Sequence)]
+struct Extension<'a> {
+    extn_id: ObjectIdentifier,
+    #[asn1(default = "Default::default")]
+    critical: bool,
+    extn_value: OctetStringRef<'a>,
+}
+
+/// BasicConstraints extension value (RFC 5280 4.2.1.9).
+#[derive(Sequence)]
+struct BasicConstraints {
+    #[asn1(default = "Default::default")]
+    ca: bool,
+    path_len_constraint: Option<u32>,
 }
 
 /// Extract the TBS (to-be-signed) portion as raw TLV bytes from a DER certificate.
@@ -123,17 +159,101 @@ fn get_certificate_tlv_bytes(input: &[u8]) -> Result<&[u8], TlsError> {
 /// Extract the Common Name from a certificate's subject field.
 fn extract_common_name<'a>(
     subject: &SequenceOf<SetOf<AttributeTypeAndValue<'a>, 1>, 7>,
-) -> Option<heapless::String<64>> {
-    for elems in subject.iter() {
-        if let Some(attr) = elems.get(0)
-            && attr.oid == COMMON_NAME_OID
-        {
-            let mut v: Vec<u8, 64> = Vec::new();
-            v.extend_from_slice(attr.value.value()).ok()?;
-            return heapless::String::from_utf8(v).ok();
+) -> Option<&'a [u8]> {
+    subject.iter().find_map(|elems| {
+        elems
+            .get(0)
+            .filter(|attr| attr.oid == COMMON_NAME_OID)
+            .map(|attr| attr.value.value())
+    })
+}
+
+/// The DER value of extension `oid`, or `None` when the certificate has none.
+fn find_extension<'a>(
+    tbs: &TbsCertificate<'a>,
+    oid: ObjectIdentifier,
+) -> Result<Option<&'a [u8]>, TlsError> {
+    let Some(extensions) = &tbs.extensions else {
+        return Ok(None);
+    };
+    let mut reader = SliceReader::new(extensions.value()).map_err(|_| TlsError::DecodeError)?;
+    while !reader.is_finished() {
+        let ext = Extension::decode(&mut reader).map_err(|_| TlsError::DecodeError)?;
+        if ext.extn_id == oid {
+            return Ok(Some(ext.extn_value.as_bytes()));
         }
     }
-    None
+    Ok(None)
+}
+
+fn basic_constraints(tbs: &TbsCertificate<'_>) -> Result<Option<BasicConstraints>, TlsError> {
+    find_extension(tbs, BASIC_CONSTRAINTS_OID)?
+        .map(|value| BasicConstraints::from_der(value).map_err(|_| TlsError::DecodeError))
+        .transpose()
+}
+
+/// Whether KeyUsage permits keyCertSign; `None` when there is no KeyUsage
+/// extension, which places no restriction.
+fn key_usage_allows_cert_sign(tbs: &TbsCertificate<'_>) -> Result<Option<bool>, TlsError> {
+    find_extension(tbs, KEY_USAGE_OID)?
+        .map(|value| {
+            let bits = BitStringRef::from_der(value).map_err(|_| TlsError::DecodeError)?;
+            Ok(bits
+                .raw_bytes()
+                .first()
+                .is_some_and(|b| b & KEY_CERT_SIGN_MASK != 0))
+        })
+        .transpose()
+}
+
+/// Call `f` with each dNSName of the SubjectAltName extension until it returns
+/// true. Returns `Ok(None)` when the certificate has no dNSName at all.
+fn any_dns_san(
+    tbs: &TbsCertificate<'_>,
+    mut f: impl FnMut(&[u8]) -> bool,
+) -> Result<Option<bool>, TlsError> {
+    let Some(value) = find_extension(tbs, SUBJECT_ALT_NAME_OID)? else {
+        return Ok(None);
+    };
+    let decode = |_| TlsError::DecodeError;
+    let mut outer = SliceReader::new(value).map_err(decode)?;
+    let header = Header::decode(&mut outer).map_err(decode)?;
+    header.tag.assert_eq(der::Tag::Sequence).map_err(decode)?;
+    let mut names =
+        SliceReader::new(outer.read_slice(header.length).map_err(decode)?).map_err(decode)?;
+
+    let mut seen_dns_name = false;
+    while !names.is_finished() {
+        let tag = names.peek_byte().ok_or(TlsError::DecodeError)?;
+        let header = Header::decode(&mut names).map_err(decode)?;
+        let name = names.read_slice(header.length).map_err(decode)?;
+        if tag == DNS_NAME_TAG {
+            seen_dns_name = true;
+            if f(name) {
+                return Ok(Some(true));
+            }
+        }
+    }
+    Ok(seen_dns_name.then_some(false))
+}
+
+/// Match `host` against a certificate name, ASCII case-insensitively. A
+/// leading `*.` matches exactly one non-empty label, and needs at least two
+/// labels after it.
+fn hostname_matches(pattern: &[u8], host: &str) -> bool {
+    let host = host.as_bytes();
+    match pattern.strip_prefix(b"*.") {
+        Some(suffix) => {
+            if !suffix.contains(&b'.') {
+                return false;
+            }
+            match host.iter().position(|&b| b == b'.') {
+                Some(dot) if dot > 0 => host[dot + 1..].eq_ignore_ascii_case(suffix),
+                _ => false,
+            }
+        }
+        None => pattern.eq_ignore_ascii_case(host),
+    }
 }
 
 /// Convert a SEC1 uncompressed public key (65 bytes, 0x04 prefix) to raw X||Y (64 bytes).
@@ -142,6 +262,132 @@ fn sec1_to_raw_pubkey(sec1: &[u8]) -> Result<PublicKey, TlsError> {
         return Err(TlsError::DecodeError);
     }
     PublicKey::try_from(&sec1[1..]).map_err(|_| TlsError::DecodeError)
+}
+
+fn subject_public_key(cert: &DecodedCertificate<'_>) -> Result<PublicKey, TlsError> {
+    let spki_bytes = cert
+        .tbs_certificate
+        .subject_public_key_info
+        .public_key
+        .as_bytes()
+        .ok_or(TlsError::DecodeError)?;
+    sec1_to_raw_pubkey(spki_bytes)
+}
+
+fn x509<'a>(entry: &CertificateEntryRef<'a>) -> Result<&'a [u8], TlsError> {
+    match entry {
+        CertificateEntryRef::X509(der) => Ok(der),
+        _ => Err(TlsError::DecodeError),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Chain validation
+// ---------------------------------------------------------------------------
+
+/// Verifies an ECDSA P-256 signature over a SHA-256 digest.
+type VerifyFn<'f> = dyn FnMut(&Digest, &Signature, &PublicKey) -> Result<(), TlsError> + 'f;
+
+/// Validate `chain` (leaf first, as sent by the server) up to `anchor` and
+/// return the leaf's public key.
+fn verify_chain(
+    anchor: &PublicKey,
+    chain: &[CertificateEntryRef<'_>],
+    host: Option<&str>,
+    verify: &mut VerifyFn<'_>,
+) -> Result<PublicKey, TlsError> {
+    // RFC 8446 4.4.2 lets the server send the root. The copy it sends may be
+    // cross-signed by a different root with a different algorithm (Amazon Root
+    // CA 3 arrives RSA-signed by Starfield), so it cannot be verified like the
+    // rest of the chain. The anchor is trusted by its key: drop copies of it
+    // from the top of the chain.
+    let is_anchor = |entry: &CertificateEntryRef<'_>| -> Result<bool, TlsError> {
+        let cert = DecodedCertificate::from_der(x509(entry)?).map_err(|_| TlsError::DecodeError)?;
+        Ok(subject_public_key(&cert).is_ok_and(|key| key.as_ref() == anchor.as_ref()))
+    };
+    let mut len = chain.len();
+    while len > 0 && is_anchor(&chain[len - 1])? {
+        len -= 1;
+    }
+    if len == 0 {
+        return Err(TlsError::InvalidCertificate);
+    }
+
+    let mut issuer_key = *anchor;
+    for i in (0..len).rev() {
+        let der = x509(&chain[i])?;
+        let cert = DecodedCertificate::from_der(der).map_err(|_| TlsError::DecodeError)?;
+
+        if cert.signature_algorithm.oid != ECDSA_SHA256_OID {
+            return Err(TlsError::InvalidSignatureScheme);
+        }
+        let hash = sha2::Sha256::digest(get_certificate_tlv_bytes(der)?);
+        let digest = Digest::try_from(hash.as_slice()).map_err(|_| TlsError::CryptoError)?;
+        let sig_bytes = cert.signature.as_bytes().ok_or(TlsError::DecodeError)?;
+        let signature = Signature::from_der(sig_bytes).map_err(|_| TlsError::InvalidSignature)?;
+        verify(&digest, &signature, &issuer_key)?;
+
+        let key = subject_public_key(&cert)?;
+        if i == 0 {
+            check_end_entity(&cert.tbs_certificate, host)?;
+            return Ok(key);
+        }
+        // Certificate `i` issues certificate `i - 1`, with `i - 1` intermediates below it.
+        check_issuer(&cert.tbs_certificate, i - 1)?;
+        issuer_key = key;
+    }
+    unreachable!("the loop returns at i == 0")
+}
+
+/// [`verify_chain`] against each anchor in turn; the first that validates wins.
+fn verify_chain_any(
+    anchors: impl IntoIterator<Item = PublicKey>,
+    chain: &[CertificateEntryRef<'_>],
+    host: Option<&str>,
+    verify: &mut VerifyFn<'_>,
+) -> Result<PublicKey, TlsError> {
+    let mut result = Err(TlsError::InvalidCertificate);
+    for anchor in anchors {
+        result = verify_chain(&anchor, chain, host, verify);
+        if result.is_ok() {
+            break;
+        }
+    }
+    result
+}
+
+fn check_issuer(tbs: &TbsCertificate<'_>, intermediates_below: usize) -> Result<(), TlsError> {
+    let Some(constraints) = basic_constraints(tbs)?.filter(|c| c.ca) else {
+        return Err(TlsError::InvalidCertificate);
+    };
+    if constraints
+        .path_len_constraint
+        .is_some_and(|max| intermediates_below > max as usize)
+    {
+        return Err(TlsError::InvalidCertificate);
+    }
+    if key_usage_allows_cert_sign(tbs)? == Some(false) {
+        return Err(TlsError::InvalidCertificate);
+    }
+    Ok(())
+}
+
+fn check_end_entity(tbs: &TbsCertificate<'_>, host: Option<&str>) -> Result<(), TlsError> {
+    if basic_constraints(tbs)?.is_some_and(|c| c.ca) {
+        return Err(TlsError::InvalidCertificate);
+    }
+    let Some(host) = host else {
+        return Ok(());
+    };
+    // RFC 6125 6.4.4: the CN is only consulted when there is no DNS SAN.
+    let matched = match any_dns_san(tbs, |name| hostname_matches(name, host))? {
+        Some(matched) => matched,
+        None => extract_common_name(&tbs.subject).is_some_and(|cn| hostname_matches(cn, host)),
+    };
+    if !matched {
+        return Err(TlsError::InvalidCertificate);
+    }
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -178,39 +424,69 @@ impl From<fn(&mut [u8]) -> Option<usize>> for CertSource<'_> {
     }
 }
 
-/// Source for the root CA public key used to verify the server certificate chain.
-pub enum RootCaSource {
+/// A P-256 public key the server chain may lead to.
+#[derive(Clone, Copy, Debug)]
+pub enum TrustAnchor {
     /// Raw 64-byte X||Y public key (provided directly or extracted from DER).
     Key(PublicKey),
     /// Public key read from an ATECC slot at verification time.
     Stored(Slot),
 }
 
-impl From<PublicKey> for RootCaSource {
+impl TrustAnchor {
+    /// Parse a DER-encoded X.509 certificate and take its subject public key.
+    pub fn from_certificate_der(der: &[u8]) -> Result<Self, TlsError> {
+        let cert = DecodedCertificate::from_der(der).map_err(|_| TlsError::DecodeError)?;
+        Ok(Self::Key(subject_public_key(&cert)?))
+    }
+}
+
+/// The trust anchors used to verify the server certificate chain.
+pub enum RootCaSource<'a> {
+    Single(TrustAnchor),
+    /// Accept a chain leading to any of these, e.g. while servers move between roots.
+    AnyOf(&'a [TrustAnchor]),
+}
+
+impl RootCaSource<'_> {
+    fn anchors(&self) -> &[TrustAnchor] {
+        match self {
+            Self::Single(anchor) => core::slice::from_ref(anchor),
+            Self::AnyOf(anchors) => anchors,
+        }
+    }
+}
+
+impl From<TrustAnchor> for RootCaSource<'_> {
+    fn from(anchor: TrustAnchor) -> Self {
+        Self::Single(anchor)
+    }
+}
+
+impl From<PublicKey> for RootCaSource<'_> {
     fn from(key: PublicKey) -> Self {
-        Self::Key(key)
+        Self::Single(TrustAnchor::Key(key))
     }
 }
 
-impl From<Slot> for RootCaSource {
+impl From<Slot> for RootCaSource<'_> {
     fn from(slot: Slot) -> Self {
-        Self::Stored(slot)
+        Self::Single(TrustAnchor::Stored(slot))
     }
 }
 
-impl TryFrom<&[u8]> for RootCaSource {
+impl<'a> From<&'a [TrustAnchor]> for RootCaSource<'a> {
+    fn from(anchors: &'a [TrustAnchor]) -> Self {
+        Self::AnyOf(anchors)
+    }
+}
+
+impl TryFrom<&[u8]> for RootCaSource<'_> {
     type Error = TlsError;
 
-    /// Parse a DER-encoded X.509 certificate and extract the subject public key.
+    /// Parse a DER-encoded X.509 certificate and trust its subject public key.
     fn try_from(der: &[u8]) -> Result<Self, TlsError> {
-        let parsed = DecodedCertificate::from_der(der).map_err(|_| TlsError::DecodeError)?;
-        let spki_bytes = parsed
-            .tbs_certificate
-            .subject_public_key_info
-            .public_key
-            .as_bytes()
-            .ok_or(TlsError::DecodeError)?;
-        Ok(Self::Key(sec1_to_raw_pubkey(spki_bytes)?))
+        Ok(Self::Single(TrustAnchor::from_certificate_der(der)?))
     }
 }
 
@@ -220,14 +496,14 @@ impl TryFrom<&[u8]> for RootCaSource {
 
 pub struct AteccVerifier<'a, M: RawMutex, PHY> {
     atca: &'a AtCaClient<M, PHY>,
-    ca_pubkey_source: RootCaSource,
+    ca_pubkey_source: RootCaSource<'a>,
     host: Option<heapless::String<64>>,
     certificate_transcript: Option<[u8; 32]>,
     server_public_key: Option<PublicKey>,
 }
 
 impl<'a, M: RawMutex, PHY> AteccVerifier<'a, M, PHY> {
-    fn new(atca: &'a AtCaClient<M, PHY>, ca_pubkey_source: impl Into<RootCaSource>) -> Self {
+    fn new(atca: &'a AtCaClient<M, PHY>, ca_pubkey_source: impl Into<RootCaSource<'a>>) -> Self {
         Self {
             atca,
             ca_pubkey_source: ca_pubkey_source.into(),
@@ -255,109 +531,25 @@ where
         transcript: &sha2::Sha256,
         cert: CertificateRef,
     ) -> Result<(), TlsError> {
-        // Resolve CA public key from the configured source
-        let mut ca_pubkey = match &self.ca_pubkey_source {
-            RootCaSource::Key(key) => *key,
-            RootCaSource::Stored(slot) => self
-                .atca
-                .memory()
-                .pubkey_blocking(*slot)
-                .map_err(|_| TlsError::InvalidCertificate)?,
+        let atca = self.atca;
+        let mut verify = |digest: &Digest, signature: &Signature, key: &PublicKey| {
+            atca.verify_external_blocking(digest, signature, key)
+                .map_err(|_| TlsError::InvalidCertificate)
         };
 
-        // Trust is anchored on this configured key, not on a server-presented
-        // copy of the root. Kept separate from `ca_pubkey`, which mutates as we
-        // descend the chain.
-        let anchor_pubkey = ca_pubkey;
+        let anchors = self
+            .ca_pubkey_source
+            .anchors()
+            .iter()
+            .filter_map(|anchor| match anchor {
+                TrustAnchor::Key(key) => Some(*key),
+                // An unreadable slot only rules out this anchor.
+                TrustAnchor::Stored(slot) => atca.memory().pubkey_blocking(*slot).ok(),
+            });
+        let server_key =
+            verify_chain_any(anchors, &cert.entries, self.host.as_deref(), &mut verify)?;
 
-        let mut cn = None;
-
-        // Walk the chain from the entry closest to CA (last) down to the leaf (first).
-        // Each entry is verified against the current verifier public key.
-        let num_entries = cert.entries.len();
-        for i in (0..num_entries).rev() {
-            let cert_data = match &cert.entries[i] {
-                CertificateEntryRef::X509(data) => *data,
-                _ => return Err(TlsError::DecodeError),
-            };
-
-            let parsed =
-                DecodedCertificate::from_der(cert_data).map_err(|_| TlsError::DecodeError)?;
-
-            // Extract this cert's public key up front so a server-presented copy
-            // of the trust anchor can be recognised before any verification.
-            let spki_bytes = parsed
-                .tbs_certificate
-                .subject_public_key_info
-                .public_key
-                .as_bytes()
-                .ok_or(TlsError::DecodeError)?;
-            let cert_pubkey = sec1_to_raw_pubkey(spki_bytes)?;
-
-            // A server MAY include the (cross-signed) root in the chain
-            // (RFC 8446 4.4.2). We already trust the anchor by its public key, so
-            // skip a presented copy of it rather than verifying it. The
-            // cross-signed Amazon Root CA 3 is RSA-signed and would otherwise
-            // trip the ECDSA-only check below.
-            if cert_pubkey.as_ref() == anchor_pubkey.as_ref() {
-                continue;
-            }
-
-            // Only ECDSA P-256 SHA-256 is supported by the ATECC608
-            if parsed.signature_algorithm.oid != ECDSA_SHA256_OID {
-                return Err(TlsError::InvalidSignatureScheme);
-            }
-
-            // Hash the TBS data with software SHA-256
-            let tbs_data = get_certificate_tlv_bytes(cert_data)?;
-            let hash = sha2::Sha256::digest(tbs_data);
-
-            // Convert hash to ATECC Digest
-            let digest =
-                crate::Digest::try_from(hash.as_slice()).map_err(|_| TlsError::CryptoError)?;
-
-            // Convert DER signature to p256::ecdsa::Signature (raw R||S internally)
-            let sig_bytes = parsed.signature.as_bytes().ok_or(TlsError::DecodeError)?;
-            let signature = p256::ecdsa::Signature::from_der(sig_bytes)
-                .map_err(|_| TlsError::InvalidSignature)?;
-
-            // Verify using ATECC hardware
-            self.atca
-                .verify_external_blocking(&digest, &signature, &ca_pubkey)
-                .map_err(|_| TlsError::InvalidCertificate)?;
-
-            if i == 0 {
-                // Leaf certificate — extract CN and store server public key
-                cn = extract_common_name(&parsed.tbs_certificate.subject);
-                self.server_public_key = Some(cert_pubkey);
-            } else {
-                // Intermediate — use its public key to verify the next cert down
-                ca_pubkey = cert_pubkey;
-            }
-        }
-
-        // Hostname verification (supports leading wildcard, e.g. *.example.com)
-        if let Some(ref host) = self.host {
-            let ok = match cn {
-                Some(ref cn) => {
-                    if let Some(wildcard_rest) = cn.strip_prefix("*.") {
-                        // Wildcard: host must have at least one label before the
-                        // matching suffix, and must not itself be a wildcard.
-                        match host.find('.') {
-                            Some(dot) => host[dot + 1..] == *wildcard_rest,
-                            None => false,
-                        }
-                    } else {
-                        host.as_str() == cn.as_str()
-                    }
-                }
-                None => false,
-            };
-            if !ok {
-                return Err(TlsError::InvalidCertificate);
-            }
-        }
-
+        self.server_public_key = Some(server_key);
         self.certificate_transcript = Some(transcript.clone().finalize().into());
         Ok(())
     }
@@ -389,11 +581,11 @@ where
 
         // Hash the verification message with software SHA-256
         let hash = sha2::Sha256::digest(&msg);
-        let digest = crate::Digest::try_from(hash.as_slice()).map_err(|_| TlsError::CryptoError)?;
+        let digest = Digest::try_from(hash.as_slice()).map_err(|_| TlsError::CryptoError)?;
 
         // Convert DER signature
-        let signature = p256::ecdsa::Signature::from_der(verify.signature)
-            .map_err(|_| TlsError::InvalidSignature)?;
+        let signature =
+            Signature::from_der(verify.signature).map_err(|_| TlsError::InvalidSignature)?;
 
         // Verify using ATECC hardware
         self.atca
@@ -466,7 +658,7 @@ impl<'a, M: RawMutex, PHY> AteccProvider<'a, M, PHY, 0> {
     pub fn new(
         atca: &'a AtCaClient<M, PHY>,
         sign_key: Slot,
-        ca_pubkey_source: impl Into<RootCaSource>,
+        ca_pubkey_source: impl Into<RootCaSource<'a>>,
     ) -> Self {
         Self {
             atca,
@@ -557,5 +749,212 @@ where
                 ))
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    //! Fixtures come from `tests/data/tls/gen.sh`.
+    use super::*;
+    use p256::ecdsa::{VerifyingKey, signature::hazmat::PrehashVerifier};
+
+    macro_rules! fixture {
+        ($path:literal) => {
+            include_bytes!(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/tests/data/tls/",
+                $path
+            ))
+            .as_slice()
+        };
+    }
+
+    const ROOT: &[u8] = fixture!("root.der");
+    /// `ROOT`'s name and key, signed by an RSA root.
+    const ROOT_CROSS_SIGNED: &[u8] = fixture!("root-cross-signed.der");
+    const OTHER_ROOT: &[u8] = fixture!("other-root.der");
+    /// Issued directly by `OTHER_ROOT`, without an intermediate.
+    const OTHER_LEAF: &[u8] = fixture!("other-leaf.der");
+    const INT: &[u8] = fixture!("int-pathlen0.der");
+    const INT_NO_CERTSIGN: &[u8] = fixture!("int-no-certsign.der");
+    const INT_NO_BASIC_CONSTRAINTS: &[u8] = fixture!("int-no-basic-constraints.der");
+    const SUB_INT: &[u8] = fixture!("sub-int.der");
+    const LEAF: &[u8] = fixture!("leaf.der");
+    const WILDCARD_LEAF: &[u8] = fixture!("wildcard-leaf.der");
+    const CN_ONLY_LEAF: &[u8] = fixture!("cn-only-leaf.der");
+    const SAN_MISMATCH_LEAF: &[u8] = fixture!("san-mismatch-leaf.der");
+    const END_ENTITY: &[u8] = fixture!("end-entity.der");
+    const END_ENTITY_ISSUED_LEAF: &[u8] = fixture!("end-entity-issued-leaf.der");
+    const OVER_PATHLEN_LEAF: &[u8] = fixture!("over-pathlen-leaf.der");
+    const NO_CERTSIGN_LEAF: &[u8] = fixture!("no-certsign-leaf.der");
+    const NO_BASIC_CONSTRAINTS_LEAF: &[u8] = fixture!("no-basic-constraints-leaf.der");
+    const CA_LEAF: &[u8] = fixture!("ca-leaf.der");
+
+    /// Stands in for the ATECC608 Verify(External) command.
+    fn software_verify(
+        digest: &Digest,
+        signature: &Signature,
+        key: &PublicKey,
+    ) -> Result<(), TlsError> {
+        let mut sec1 = [0u8; 65];
+        sec1[0] = 0x04;
+        sec1[1..].copy_from_slice(key.as_ref());
+        VerifyingKey::from_sec1_bytes(&sec1)
+            .map_err(|_| TlsError::DecodeError)?
+            .verify_prehash(digest.as_ref(), signature)
+            .map_err(|_| TlsError::InvalidCertificate)
+    }
+
+    fn key_of(der: &[u8]) -> PublicKey {
+        match TrustAnchor::from_certificate_der(der).unwrap() {
+            TrustAnchor::Key(key) => key,
+            TrustAnchor::Stored(_) => unreachable!(),
+        }
+    }
+
+    fn verify_any(anchors: &[&[u8]], host: &str, chain: &[&[u8]]) -> Result<PublicKey, TlsError> {
+        let entries: Vec<CertificateEntryRef<'_>, 8> = chain
+            .iter()
+            .map(|der| CertificateEntryRef::X509(der))
+            .collect();
+        verify_chain_any(
+            anchors.iter().map(|der| key_of(der)),
+            &entries,
+            Some(host),
+            &mut software_verify,
+        )
+    }
+
+    fn verify(anchor: &[u8], host: &str, chain: &[&[u8]]) -> Result<PublicKey, TlsError> {
+        verify_any(&[anchor], host, chain)
+    }
+
+    fn rejected(result: Result<PublicKey, TlsError>) -> bool {
+        matches!(result, Err(TlsError::InvalidCertificate))
+    }
+
+    #[test]
+    fn chain_with_cross_signed_root_copy() {
+        let key = verify(ROOT, "good.example", &[LEAF, INT, ROOT_CROSS_SIGNED]).unwrap();
+        assert_eq!(key.as_ref(), key_of(LEAF).as_ref());
+    }
+
+    #[test]
+    fn chain_without_root_copy() {
+        verify(ROOT, "good.example", &[LEAF, INT]).unwrap();
+    }
+
+    #[test]
+    fn leaf_issued_directly_by_the_root() {
+        verify(OTHER_ROOT, "other.example", &[OTHER_LEAF, OTHER_ROOT]).unwrap();
+        verify(OTHER_ROOT, "other.example", &[OTHER_LEAF]).unwrap();
+    }
+
+    #[test]
+    fn rejects_other_hostname() {
+        assert!(rejected(verify(ROOT, "other.example", &[LEAF, INT])));
+        assert!(rejected(verify(OTHER_ROOT, "good.example", &[OTHER_LEAF])));
+    }
+
+    #[test]
+    fn rejects_unrelated_anchor() {
+        assert!(verify(OTHER_ROOT, "good.example", &[LEAF, INT]).is_err());
+        assert!(verify(ROOT, "other.example", &[OTHER_LEAF]).is_err());
+    }
+
+    #[test]
+    fn any_anchor_accepts_either_root() {
+        for anchors in [[ROOT, OTHER_ROOT], [OTHER_ROOT, ROOT]] {
+            verify_any(&anchors, "good.example", &[LEAF, INT]).unwrap();
+            verify_any(&anchors, "good.example", &[LEAF, INT, ROOT_CROSS_SIGNED]).unwrap();
+            verify_any(&anchors, "other.example", &[OTHER_LEAF]).unwrap();
+        }
+    }
+
+    #[test]
+    fn tampered_signature_is_rejected() {
+        let mut tampered: std::vec::Vec<u8> = LEAF.to_vec();
+        *tampered.last_mut().unwrap() ^= 0x01;
+        assert!(verify(ROOT, "good.example", &[&tampered, INT]).is_err());
+    }
+
+    #[test]
+    fn end_entity_cannot_issue() {
+        assert!(rejected(verify(
+            ROOT,
+            "good.example",
+            &[END_ENTITY_ISSUED_LEAF, END_ENTITY, INT]
+        )));
+    }
+
+    #[test]
+    fn issuer_without_basic_constraints_cannot_issue() {
+        assert!(rejected(verify(
+            ROOT,
+            "good.example",
+            &[NO_BASIC_CONSTRAINTS_LEAF, INT_NO_BASIC_CONSTRAINTS]
+        )));
+    }
+
+    #[test]
+    fn path_length_constraint_enforced() {
+        assert!(rejected(verify(
+            ROOT,
+            "good.example",
+            &[OVER_PATHLEN_LEAF, SUB_INT, INT]
+        )));
+    }
+
+    #[test]
+    fn issuer_key_usage_must_allow_cert_sign() {
+        assert!(rejected(verify(
+            ROOT,
+            "good.example",
+            &[NO_CERTSIGN_LEAF, INT_NO_CERTSIGN]
+        )));
+    }
+
+    #[test]
+    fn ca_certificate_cannot_be_end_entity() {
+        assert!(rejected(verify(ROOT, "good.example", &[CA_LEAF, INT])));
+    }
+
+    #[test]
+    fn chain_of_only_the_anchor_is_rejected() {
+        assert!(rejected(verify(ROOT, "root", &[ROOT])));
+    }
+
+    #[test]
+    fn wildcard_san_matches_one_label() {
+        verify(ROOT, "a.good.example", &[WILDCARD_LEAF, INT]).unwrap();
+        assert!(rejected(verify(
+            ROOT,
+            "good.example",
+            &[WILDCARD_LEAF, INT]
+        )));
+        assert!(rejected(verify(
+            ROOT,
+            "a.b.good.example",
+            &[WILDCARD_LEAF, INT]
+        )));
+    }
+
+    #[test]
+    fn common_name_is_used_only_without_dns_san() {
+        verify(ROOT, "good.example", &[CN_ONLY_LEAF, INT]).unwrap();
+        assert!(rejected(verify(
+            ROOT,
+            "good.example",
+            &[SAN_MISMATCH_LEAF, INT]
+        )));
+    }
+
+    #[test]
+    fn hostname_matching() {
+        assert!(hostname_matches(b"good.example", "GOOD.example"));
+        assert!(!hostname_matches(b"good.example", "a.good.example"));
+        assert!(hostname_matches(b"*.good.example", "A.good.example"));
+        assert!(!hostname_matches(b"*.example", "good.example"));
+        assert!(!hostname_matches(b"*.good.example", ".good.example"));
     }
 }
